@@ -8,8 +8,10 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
     private var channel: FlutterMethodChannel?
 
     private var mapView: MLNMapView
+    private var activeSnapshotter: MLNMapSnapshotter?
     private var isMapReady = false
     private var dragEnabled = true
+    private var featureTapsTriggersMapClick = false
     private var isFirstStyleLoad = true
     private var onStyleLoadedCalled = false
     private var mapReadyResult: FlutterResult?
@@ -18,10 +20,10 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
     private var dragFeature: MLNFeature?
 
     private var initialTilt: CGFloat?
-    private var cameraTargetBounds: MLNCoordinateBounds?
     private var trackCameraPosition = false
     private var myLocationEnabled = false
     private var scrollingEnabled = true
+    private var isAdjustingCameraProgrammatically = false
 
     private var interactiveFeatureLayerIds = Set<String>()
     private var addedShapesByLayer = [String: MLNShape]()
@@ -30,15 +32,54 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
         return mapView
     }
 
+    private var styleIsReady: Bool {
+        return onStyleLoadedCalled && mapView.style != nil
+    }
+
+    private static func createMapView(
+        args: Any?,
+        frame: CGRect,
+        registrar: FlutterPluginRegistrar
+    ) -> MLNMapView {
+        if let args = args as? [String: Any],
+            let styleString = args["styleString"] as? String
+        {
+            if Self.styleStringIsJSON(styleString) {
+                return MLNMapView(frame: frame, styleJSON: styleString)
+            }
+
+            if let url = Self.styleStringAsURL(
+                styleString,
+                registrar: registrar
+            ) {
+                return MLNMapView(frame: frame, styleURL: url)
+            }
+        }
+
+        // Fallback to default if neither JSON nor valid URL
+        NSLog(
+            """
+            Warning: MapLibreMapController - Initializing map view with \
+            default style. This capability will be removed in a future release.
+            """
+        )
+        // https://github.com/maplibre/maplibre-native/issues/709
+        return MLNMapView(frame: frame)
+    }
+
     init(
         withFrame frame: CGRect,
         viewIdentifier viewId: Int64,
         arguments args: Any?,
         registrar: FlutterPluginRegistrar
     ) {
-        mapView = MLNMapView(frame: frame)
+        mapView = Self.createMapView(
+            args: args,
+            frame: frame,
+            registrar: registrar
+        )
+
         mapView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        mapView.logoView.isHidden = true
         self.registrar = registrar
 
         super.init()
@@ -56,7 +97,8 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
             target: self,
             action: #selector(handleMapTap(sender:))
         )
-        for recognizer in mapView.gestureRecognizers! where recognizer is UITapGestureRecognizer {
+        for recognizer in mapView.gestureRecognizers!
+        where (recognizer as? UITapGestureRecognizer)?.numberOfTapsRequired == 2 {
             singleTap.require(toFail: recognizer)
         }
         mapView.addGestureRecognizer(singleTap)
@@ -65,11 +107,6 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
             target: self,
             action: #selector(handleMapLongPress(sender:))
         )
-        for recognizer in mapView.gestureRecognizers!
-            where recognizer is UILongPressGestureRecognizer
-        {
-            longPress.require(toFail: recognizer)
-        }
         var longPressRecognizerAdded = false
 
         if let args = args as? [String: Any] {
@@ -135,7 +172,10 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
                     isFirstStyleLoad = false
                     if let channel = channel {
                         onStyleLoadedCalled = true
-                        channel.invokeMethod("map#onStyleLoaded", arguments: nil)
+                        // Defer the callback to the next run loop iteration to avoid race conditions
+                        DispatchQueue.main.async {
+                            channel.invokeMethod("map#onStyleLoaded", arguments: nil)
+                        }
                     }
                 }
             } else {
@@ -207,7 +247,13 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
                 reply["longitude"] = loc.longitude as NSObject
                 result(reply)
             } else {
-                result(nil)
+                result(
+                    FlutterError(
+                        code: "LOCATION_UNAVAILABLE",
+                        message: "User location is not available",
+                        details: nil
+                    )
+                )
             }
         case "map#setMapLanguage":
             guard let arguments = methodCall.arguments as? [String: Any] else { return }
@@ -218,7 +264,7 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
         case "map#queryRenderedFeatures":
             guard let arguments = methodCall.arguments as? [String: Any] else { return }
             var styleLayerIdentifiers: Set<String>?
-            if let layerIds = arguments["layerIds"] as? [String] {
+            if let layerIds = arguments["layerIds"] as? [String], !layerIds.isEmpty {
                 styleLayerIdentifiers = Set<String>(layerIds)
             }
             var filterExpression: NSPredicate?
@@ -265,6 +311,148 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
         case "map#getTelemetryEnabled":
             let telemetryEnabled = UserDefaults.standard.bool(forKey: "MLNMapboxMetricsEnabled")
             result(telemetryEnabled)
+        case "map#setMaximumFps":
+            guard let arguments = methodCall.arguments as? [String: Any] else { return }
+            if let fps = arguments["fps"] as? Int {
+                mapView.preferredFramesPerSecond = MLNMapViewPreferredFramesPerSecond(rawValue: fps)
+            }
+            result(nil)
+        case "map#forceOnlineMode":
+            // Force online mode by ensuring network requests are enabled
+            // In MapLibre GL iOS, this is typically handled by the style and data sources
+            result(nil)
+        case "camera#ease":
+            guard let arguments = methodCall.arguments as? [String: Any] else { 
+                result(false)
+                return 
+            }
+            guard let cameraUpdate = arguments["cameraUpdate"] as? [Any] else { 
+                result(false)
+                return 
+            }
+            guard let camera = Convert.parseCameraUpdate(cameraUpdate: cameraUpdate, mapView: mapView) else { 
+                result(false)
+                return 
+            }
+
+            let completion = {
+                result(true)
+            }
+
+            if let duration = arguments["duration"] as? Double, duration > 0 {
+                let interval: TimeInterval = duration / 1000.0
+                
+                // Create timing function based on interpolation parameter
+                var timingFunction: CAMediaTimingFunction?
+                if let interpolationStr = arguments["interpolation"] as? String {
+                    switch interpolationStr {
+                    case "linear":
+                        timingFunction = CAMediaTimingFunction(name: CAMediaTimingFunctionName.linear)
+                    case "easeInOut":
+                        timingFunction = CAMediaTimingFunction(name: CAMediaTimingFunctionName.easeInEaseOut)
+                    case "easeOut":
+                        timingFunction = CAMediaTimingFunction(name: CAMediaTimingFunctionName.easeOut)
+                    case "fastOutLinearIn":
+                        // Material Design "fast out, linear in" cubic Bezier (0.4, 0.0, 1.0, 1.0).
+                        timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 1.0, 1.0)
+                    default:
+                        timingFunction = CAMediaTimingFunction(name: CAMediaTimingFunctionName.easeInEaseOut)
+                    }
+                } else {
+                    timingFunction = CAMediaTimingFunction(name: CAMediaTimingFunctionName.easeInEaseOut)
+                }
+                
+                mapView.setCamera(camera, withDuration: interval, animationTimingFunction: timingFunction, completionHandler: completion)
+            } else {
+                mapView.setCamera(camera, animated: true)
+                completion()
+            }
+        case "map#queryCameraPosition":
+            if let camera = getCamera() {
+                result(camera.toDict(mapView: mapView))
+            } else {
+                result(nil)
+            }
+        case "map#editGeoJsonSource":
+            guard let arguments = methodCall.arguments as? [String: Any] else { return }
+            guard let srcId = arguments["id"] as? String else { return }
+            guard let srcData = arguments["data"] as? String else { return }
+            guard let style = self.mapView.style else { return }
+
+            var ret: Bool = false
+            var reply: [String: Bool] = [:]
+            if let data = srcData.data(using: String.Encoding.utf8) {
+                let src = style.source(withIdentifier: srcId)
+                if src != nil && src is MLNShapeSource {
+                    let geojsonSrc = src as! MLNShapeSource
+                    let geojsonData = try? MLNShape(data: data, encoding: String.Encoding.utf8.rawValue)
+                    if geojsonData != nil {
+                        geojsonSrc.shape = geojsonData
+                        ret = true
+                    }
+                }
+            }
+
+            reply["result"] = ret
+            result(reply)
+        case "map#editGeoJsonUrl":
+            guard let arguments = methodCall.arguments as? [String: Any] else { return }
+            guard let srcId = arguments["id"] as? String else { return }
+            guard let srcUrl = arguments["url"] as? String else { return }
+            guard let style = self.mapView.style else { return }
+
+            var ret: Bool = false
+            var reply: [String: Bool] = [:]
+            let src = style.source(withIdentifier: srcId)
+            if src != nil && src is MLNShapeSource {
+                let geojsonSrc = src as! MLNShapeSource
+                let geojsonUrl = URL(string: srcUrl)
+                if geojsonUrl != nil {
+                    geojsonSrc.url = geojsonUrl
+                    ret = true
+                }
+            }
+
+            reply["result"] = ret
+            result(reply)
+        case "map#setLayerFilter":
+            guard let arguments = methodCall.arguments as? [String: Any] else { return }
+            guard let layerId = arguments["id"] as? String else { return }
+            guard let layerFilter = arguments["filter"] as? String else { return }
+            guard let style = self.mapView.style else { return }
+
+            var ret: Bool = false
+            var reply: [String: Bool] = [:]
+            let layer = style.layer(withIdentifier: layerId)
+            if layer != nil {
+                do {
+                    if let data = layerFilter.data(using: .utf8) {
+                        let jsonFilter = try JSONSerialization.jsonObject(with: data, options: [])
+                        let predicate = NSPredicate(mglJSONObject: jsonFilter)
+                        if let layer = layer as? MLNVectorStyleLayer {
+                            layer.predicate = predicate
+                            ret = true
+                        }
+                    }
+                } catch {
+                    print("Error parsing filter: \(error.localizedDescription)")
+                }
+            }
+
+            reply["result"] = ret
+            result(reply)
+        case "map#getStyle":
+            var reply: [String: Bool] = [:]
+            reply["result"] = false
+            result(reply)
+        case "map#setCustomHeaders":
+            guard let arguments = methodCall.arguments as? [String: Any] else { return }
+            guard let headers = arguments["headers"] as? [String:String] else { return }
+            guard let filter = arguments["filter"] as? [String] else { return }
+            MapLibreCustomHeaders.setCustomHeaders(headers, filter: filter)
+            result(nil)
+        case "map#getCustomHeaders":
+            result(MapLibreCustomHeaders.getCustomHeaders())
         case "map#getVisibleRegion":
             var reply = [String: NSObject]()
             let visibleRegion = mapView.visibleCoordinateBounds
@@ -354,7 +542,7 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
             guard let arguments = methodCall.arguments as? [String: Any] else { return }
             guard let sourceId = arguments["sourceId"] as? String else { return }
             guard let layerId = arguments["layerId"] as? String else { return }
-            guard let properties = arguments["properties"] as? [String: String] else { return }
+            guard let properties = arguments["properties"] as? [String: Any] else { return }
             guard let enableInteraction = arguments["enableInteraction"] as? Bool else { return }
             let belowLayerId = arguments["belowLayerId"] as? String
             let sourceLayer = arguments["sourceLayer"] as? String
@@ -382,7 +570,7 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
             guard let arguments = methodCall.arguments as? [String: Any] else { return }
             guard let sourceId = arguments["sourceId"] as? String else { return }
             guard let layerId = arguments["layerId"] as? String else { return }
-            guard let properties = arguments["properties"] as? [String: String] else { return }
+            guard let properties = arguments["properties"] as? [String: Any] else { return }
             guard let enableInteraction = arguments["enableInteraction"] as? Bool else { return }
             let belowLayerId = arguments["belowLayerId"] as? String
             let sourceLayer = arguments["sourceLayer"] as? String
@@ -409,7 +597,7 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
         case "layer#setProperties":
             guard let arguments = methodCall.arguments as? [String: Any] else { return }
             guard let layerId = arguments["layerId"] as? String else { return }
-            guard let properties = arguments["properties"] as? [String: String] else { return }
+            guard let properties = arguments["properties"] as? [String: Any] else { return }
 
             guard let layer = mapView.style?.layer(withIdentifier: layerId) else {
                 result(FlutterError(
@@ -449,7 +637,7 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
             guard let arguments = methodCall.arguments as? [String: Any] else { return }
             guard let sourceId = arguments["sourceId"] as? String else { return }
             guard let layerId = arguments["layerId"] as? String else { return }
-            guard let properties = arguments["properties"] as? [String: String] else { return }
+            guard let properties = arguments["properties"] as? [String: Any] else { return }
             guard let enableInteraction = arguments["enableInteraction"] as? Bool else { return }
             let belowLayerId = arguments["belowLayerId"] as? String
             let sourceLayer = arguments["sourceLayer"] as? String
@@ -477,7 +665,7 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
             guard let arguments = methodCall.arguments as? [String: Any] else { return }
             guard let sourceId = arguments["sourceId"] as? String else { return }
             guard let layerId = arguments["layerId"] as? String else { return }
-            guard let properties = arguments["properties"] as? [String: String] else { return }
+            guard let properties = arguments["properties"] as? [String: Any] else { return }
             guard let enableInteraction = arguments["enableInteraction"] as? Bool else { return }
             let belowLayerId = arguments["belowLayerId"] as? String
             let sourceLayer = arguments["sourceLayer"] as? String
@@ -505,7 +693,7 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
             guard let arguments = methodCall.arguments as? [String: Any] else { return }
             guard let sourceId = arguments["sourceId"] as? String else { return }
             guard let layerId = arguments["layerId"] as? String else { return }
-            guard let properties = arguments["properties"] as? [String: String] else { return }
+            guard let properties = arguments["properties"] as? [String: Any] else { return }
             guard let enableInteraction = arguments["enableInteraction"] as? Bool else { return }
             let belowLayerId = arguments["belowLayerId"] as? String
             let sourceLayer = arguments["sourceLayer"] as? String
@@ -533,11 +721,12 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
             guard let arguments = methodCall.arguments as? [String: Any] else { return }
             guard let sourceId = arguments["sourceId"] as? String else { return }
             guard let layerId = arguments["layerId"] as? String else { return }
-            guard let properties = arguments["properties"] as? [String: String] else { return }
+            guard let properties = arguments["properties"] as? [String: Any] else { return }
             let belowLayerId = arguments["belowLayerId"] as? String
             let minzoom = arguments["minzoom"] as? Double
             let maxzoom = arguments["maxzoom"] as? Double
-            addHillshadeLayer(
+
+            let addResult = addHillshadeLayer(
                 sourceId: sourceId,
                 layerId: layerId,
                 belowLayerId: belowLayerId,
@@ -545,17 +734,21 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
                 maximumZoomLevel: maxzoom,
                 properties: properties
             )
-            result(nil)
+
+            switch addResult {
+            case .success: result(nil)
+            case let .failure(error): result(error.flutterError)
+            }
 
         case "heatmapLayer#add":
             guard let arguments = methodCall.arguments as? [String: Any] else { return }
             guard let sourceId = arguments["sourceId"] as? String else { return }
             guard let layerId = arguments["layerId"] as? String else { return }
-            guard let properties = arguments["properties"] as? [String: String] else { return }
+            guard let properties = arguments["properties"] as? [String: Any] else { return }
             let belowLayerId = arguments["belowLayerId"] as? String
             let minzoom = arguments["minzoom"] as? Double
             let maxzoom = arguments["maxzoom"] as? Double
-            addHeatmapLayer(
+            let addResult = addHeatmapLayer(
                 sourceId: sourceId,
                 layerId: layerId,
                 belowLayerId: belowLayerId,
@@ -563,17 +756,20 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
                 maximumZoomLevel: maxzoom,
                 properties: properties
             )
-            result(nil)
+            switch addResult {
+            case .success: result(nil)
+            case let .failure(error): result(error.flutterError)
+            }
 
         case "rasterLayer#add":
             guard let arguments = methodCall.arguments as? [String: Any] else { return }
             guard let sourceId = arguments["sourceId"] as? String else { return }
             guard let layerId = arguments["layerId"] as? String else { return }
-            guard let properties = arguments["properties"] as? [String: String] else { return }
+            guard let properties = arguments["properties"] as? [String: Any] else { return }
             let belowLayerId = arguments["belowLayerId"] as? String
             let minzoom = arguments["minzoom"] as? Double
             let maxzoom = arguments["maxzoom"] as? Double
-            addRasterLayer(
+            let addResult = addRasterLayer(
                 sourceId: sourceId,
                 layerId: layerId,
                 belowLayerId: belowLayerId,
@@ -581,7 +777,10 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
                 maximumZoomLevel: maxzoom,
                 properties: properties
             )
-            result(nil)
+            switch addResult {
+            case .success: result(nil)
+            case let .failure(error): result(error.flutterError)
+            }
 
         case "style#addImage":
             guard let arguments = methodCall.arguments as? [String: Any] else { return }
@@ -723,7 +922,6 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
             }
 
             mapView.style?.addLayer(layer)
-            result(nil)
         case "style#addLayerBelow":
             guard let arguments = methodCall.arguments as? [String: Any] else { return }
             guard let imageLayerId = arguments["imageLayerId"] as? String else { return }
@@ -776,7 +974,9 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
             guard let arguments = methodCall.arguments as? [String: Any] else { return }
             guard let layerId = arguments["layerId"] as? String else { return }
             guard let layer = mapView.style?.layer(withIdentifier: layerId) else {
-                result(nil)
+                result(MethodCallError.layerNotFound(
+                   layerId: layerId
+                ).flutterError)
                 return
             }
             interactiveFeatureLayerIds.remove(layerId)
@@ -803,7 +1003,9 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
             guard let layerId = arguments["layerId"] as? String else { return }
             guard let filter = arguments["filter"] as? String else { return }
             guard let layer = mapView.style?.layer(withIdentifier: layerId) else {
-                result(nil)
+                result(MethodCallError.layerNotFound(
+                   layerId: layerId
+                ).flutterError)
                 return
             }
             switch setFilter(layer, filter) {
@@ -815,36 +1017,54 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
             guard let arguments = methodCall.arguments as? [String: Any] else { return }
             guard let sourceId = arguments["sourceId"] as? String else { return }
             guard let geojson = arguments["geojson"] as? String else { return }
-            addSourceGeojson(sourceId: sourceId, geojson: geojson)
-            result(nil)
+            let addResult = addSourceGeojson(sourceId: sourceId, geojson: geojson)
+
+            switch addResult {
+            case .success: result(nil)
+            case let .failure(error): result(error.flutterError)
+            }
 
         case "style#addSource":
             guard let arguments = methodCall.arguments as? [String: Any] else { return }
             guard let sourceId = arguments["sourceId"] as? String else { return }
             guard let properties = arguments["properties"] as? [String: Any] else { return }
-            addSource(sourceId: sourceId, properties: properties)
-            result(nil)
+            let addResult = addSource(sourceId: sourceId, properties: properties)
+
+            switch addResult {
+            case .success: result(nil)
+            case let .failure(error): result(error.flutterError)
+            }
 
         case "source#setGeoJson":
             guard let arguments = methodCall.arguments as? [String: Any] else { return }
             guard let sourceId = arguments["sourceId"] as? String else { return }
             guard let geojson = arguments["geojson"] as? String else { return }
-            setSource(sourceId: sourceId, geojson: geojson)
-            result(nil)
+            let setResult = setSource(sourceId: sourceId, geojson: geojson)
+
+            switch setResult {
+            case .success: result(nil)
+            case let .failure(error): result(error.flutterError)
+            }
 
         case "source#setFeature":
             guard let arguments = methodCall.arguments as? [String: Any] else { return }
             guard let sourceId = arguments["sourceId"] as? String else { return }
             guard let geojson = arguments["geojsonFeature"] as? String else { return }
-            setFeature(sourceId: sourceId, geojsonFeature: geojson)
-            result(nil)
+            let setResult = setFeature(sourceId: sourceId, geojsonFeature: geojson)
+
+            switch setResult {
+            case .success: result(nil)
+            case let .failure(error): result(error.flutterError)
+            }
 
         case "layer#setVisibility":
             guard let arguments = methodCall.arguments as? [String: Any] else { return }
             guard let layerId = arguments["layerId"] as? String else { return }
             guard let visible = arguments["visible"] as? Bool else { return }
             guard let layer = mapView.style?.layer(withIdentifier: layerId) else {
-                result(nil)
+                result(MethodCallError.layerNotFound(
+                   layerId: layerId
+                ).flutterError)
                 return
             }
             layer.isVisible = visible
@@ -939,6 +1159,85 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
             reply["filter"] = currentLayerFilter as NSObject
             result(reply)
 
+        case "style#setStyle":
+            if let arguments = methodCall.arguments as? [String: Any] {
+              if let style = arguments["style"] as? String {
+                setStyleString(styleString: style)
+                result(nil)
+              } else {
+                // Error for missing style key in argument
+                result(
+                    FlutterError(
+                        code: "invalidStyleString",
+                        message: "Missing style key in arguments",
+                        details: nil
+                    )
+                )
+              }
+            } else {
+              // Error for invalid arguments type
+              result(
+                  FlutterError(
+                      code: "invalidArgumentsType",
+                      message: "Arguments not of type [String: Any]",
+                      details: nil
+                  )
+              )
+            }
+        case "map#takeSnapshot":
+            guard let styleURL = mapView.styleURL else {
+                result(FlutterError(
+                    code: "STYLE_NOT_READY",
+                    message: "Map style is not loaded",
+                    details: nil
+                ))
+                return
+            }
+
+            let args = methodCall.arguments as? [String: Any]
+            let width = args?["width"] as? Int
+            let height = args?["height"] as? Int
+
+            let snapshotWidth = width ?? Int(mapView.bounds.width)
+            let snapshotHeight = height ?? Int(mapView.bounds.height)
+
+            // Cancel any in-progress snapshot before starting a new one
+            activeSnapshotter?.cancel()
+
+            let size = CGSize(width: snapshotWidth, height: snapshotHeight)
+            let options = MLNMapSnapshotOptions(
+                styleURL: styleURL,
+                camera: mapView.camera,
+                size: size
+            )
+            options.zoomLevel = mapView.zoomLevel
+
+            let snapshotter = MLNMapSnapshotter(options: options)
+            // Store strong reference before starting to avoid deallocation
+            self.activeSnapshotter = snapshotter
+
+            snapshotter.start { [weak self] snapshot, error in
+                self?.activeSnapshotter = nil
+
+                if let error = error {
+                    result(FlutterError(
+                        code: "SNAPSHOT_ERROR",
+                        message: error.localizedDescription,
+                        details: nil
+                    ))
+                    return
+                }
+                guard let snapshot = snapshot,
+                      let pngData = snapshot.image.pngData() else {
+                    result(FlutterError(
+                        code: "SNAPSHOT_ERROR",
+                        message: "Failed to generate snapshot",
+                        details: nil
+                    ))
+                    return
+                }
+                result(FlutterStandardTypedData(bytes: pngData))
+            }
         default:
             result(FlutterMethodNotImplemented)
         }
@@ -985,7 +1284,15 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
      *  Scan layers from top to bottom and return the first matching feature
      */
     private func firstFeatureOnLayers(at: CGPoint) -> (feature: MLNFeature?, layerId: String?) {
-        guard let style = mapView.style else { return (nil, nil) }
+        guard let style = mapView.style else { 
+            NSLog("MapLibreMapController - Map style is nil")
+            return (nil, nil) 
+        }
+        
+        guard styleIsReady else { 
+            NSLog("MapLibreMapController - Map style is not ready yet")
+            return (nil, nil) 
+        }
 
         // get layers in order (interactiveFeatureLayerIds is unordered)
         let clickableLayers = style.layers.filter { layer in
@@ -1023,7 +1330,17 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
                         "lat": coordinate.latitude,
                         "layerId": result.layerId,
             ])
+            // Fire map#onMapClick only if featureTapsTriggersMapClick is true
+            if featureTapsTriggersMapClick {
+                channel?.invokeMethod("map#onMapClick", arguments: [
+                    "x": point.x,
+                    "y": point.y,
+                    "lng": coordinate.longitude,
+                    "lat": coordinate.latitude,
+                ])
+            }
         } else {
+            // Always fire map#onMapClick when no feature is tapped
             channel?.invokeMethod("map#onMapClick", arguments: [
                 "x": point.x,
                 "y": point.y,
@@ -1166,10 +1483,13 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
         if !isFirstStyleLoad || mapReadyResult != nil {
             isFirstStyleLoad = false
 
-
-
             if let channel = channel {
-                channel.invokeMethod("map#onStyleLoaded", arguments: nil)
+                onStyleLoadedCalled = true
+                // Defer the callback to the next run loop iteration to avoid race conditions
+                // where the map's internal state is not fully ready for operations like camera animations
+                DispatchQueue.main.async {
+                    channel.invokeMethod("map#onStyleLoaded", arguments: nil)
+                }
             }
         }
     }
@@ -1199,6 +1519,23 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
         }
     }
 
+    private func validateBeforeLayerAdd(
+        sourceId: String,
+        layerId: String
+    ) -> Result<(MLNStyle, MLNSource), MethodCallError> {
+        guard let style = mapView.style else {
+            return .failure(.styleNotFound)
+        }
+        guard let source = style.source(withIdentifier: sourceId) else {
+            return .failure(.sourceNotFound(sourceId: sourceId))
+        }
+        guard style.layer(withIdentifier: layerId) == nil else {
+            return .failure(.layerAlreadyExists(layerId: layerId))
+        }
+        return .success((style, source))
+    }
+
+
     func addSymbolLayer(
         sourceId: String,
         layerId: String,
@@ -1208,40 +1545,41 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
         maximumZoomLevel: Double?,
         filter: String?,
         enableInteraction: Bool,
-        properties: [String: String]
+        properties: [String: Any]
     ) -> Result<Void, MethodCallError> {
-        if let style = mapView.style {
-            if let source = style.source(withIdentifier: sourceId) {
-                let layer = MLNSymbolStyleLayer(identifier: layerId, source: source)
-                LayerPropertyConverter.addSymbolProperties(
-                    symbolLayer: layer,
-                    properties: properties
-                )
-                if let sourceLayerIdentifier = sourceLayerIdentifier {
-                    layer.sourceLayerIdentifier = sourceLayerIdentifier
-                }
-                if let minimumZoomLevel = minimumZoomLevel {
-                    layer.minimumZoomLevel = Float(minimumZoomLevel)
-                }
-                if let maximumZoomLevel = maximumZoomLevel {
-                    layer.maximumZoomLevel = Float(maximumZoomLevel)
-                }
-                if let filter = filter {
-                    if case let .failure(error) = setFilter(layer, filter) {
-                        return .failure(error)
-                    }
-                }
-                if let id = belowLayerId, let belowLayer = style.layer(withIdentifier: id) {
-                    style.insertLayer(layer, below: belowLayer)
-                } else {
-                    style.addLayer(layer)
-                }
-                if enableInteraction {
-                    interactiveFeatureLayerIds.insert(layerId)
+        switch validateBeforeLayerAdd(sourceId: sourceId, layerId: layerId) {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let (style, source)):
+            let layer = MLNSymbolStyleLayer(identifier: layerId, source: source)
+            LayerPropertyConverter.addSymbolProperties(
+                symbolLayer: layer,
+                properties: properties
+            )
+            if let sourceLayerIdentifier = sourceLayerIdentifier {
+                layer.sourceLayerIdentifier = sourceLayerIdentifier
+            }
+            if let minimumZoomLevel = minimumZoomLevel {
+                layer.minimumZoomLevel = Float(minimumZoomLevel)
+            }
+            if let maximumZoomLevel = maximumZoomLevel {
+                layer.maximumZoomLevel = Float(maximumZoomLevel)
+            }
+            if let filter = filter {
+                if case let .failure(error) = setFilter(layer, filter) {
+                    return .failure(error)
                 }
             }
+            if let id = belowLayerId, let belowLayer = style.layer(withIdentifier: id) {
+                style.insertLayer(layer, below: belowLayer)
+            } else {
+                style.addLayer(layer)
+            }
+            if enableInteraction {
+                interactiveFeatureLayerIds.insert(layerId)
+            }
+            return .success(())
         }
-        return .success(())
     }
 
     func addLineLayer(
@@ -1253,37 +1591,38 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
         maximumZoomLevel: Double?,
         filter: String?,
         enableInteraction: Bool,
-        properties: [String: String]
+        properties: [String: Any]
     ) -> Result<Void, MethodCallError> {
-        if let style = mapView.style {
-            if let source = style.source(withIdentifier: sourceId) {
-                let layer = MLNLineStyleLayer(identifier: layerId, source: source)
-                LayerPropertyConverter.addLineProperties(lineLayer: layer, properties: properties)
-                if let sourceLayerIdentifier = sourceLayerIdentifier {
-                    layer.sourceLayerIdentifier = sourceLayerIdentifier
-                }
-                if let minimumZoomLevel = minimumZoomLevel {
-                    layer.minimumZoomLevel = Float(minimumZoomLevel)
-                }
-                if let maximumZoomLevel = maximumZoomLevel {
-                    layer.maximumZoomLevel = Float(maximumZoomLevel)
-                }
-                if let filter = filter {
-                    if case let .failure(error) = setFilter(layer, filter) {
-                        return .failure(error)
-                    }
-                }
-                if let id = belowLayerId, let belowLayer = style.layer(withIdentifier: id) {
-                    style.insertLayer(layer, below: belowLayer)
-                } else {
-                    style.addLayer(layer)
-                }
-                if enableInteraction {
-                    interactiveFeatureLayerIds.insert(layerId)
+        switch validateBeforeLayerAdd(sourceId: sourceId, layerId: layerId) {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let (style, source)):
+            let layer = MLNLineStyleLayer(identifier: layerId, source: source)
+            LayerPropertyConverter.addLineProperties(lineLayer: layer, properties: properties)
+            if let sourceLayerIdentifier = sourceLayerIdentifier {
+                layer.sourceLayerIdentifier = sourceLayerIdentifier
+            }
+            if let minimumZoomLevel = minimumZoomLevel {
+                layer.minimumZoomLevel = Float(minimumZoomLevel)
+            }
+            if let maximumZoomLevel = maximumZoomLevel {
+                layer.maximumZoomLevel = Float(maximumZoomLevel)
+            }
+            if let filter = filter {
+                if case let .failure(error) = setFilter(layer, filter) {
+                    return .failure(error)
                 }
             }
+            if let id = belowLayerId, let belowLayer = style.layer(withIdentifier: id) {
+                style.insertLayer(layer, below: belowLayer)
+            } else {
+                style.addLayer(layer)
+            }
+            if enableInteraction {
+                interactiveFeatureLayerIds.insert(layerId)
+            }
+            return .success(())
         }
-        return .success(())
     }
 
     func addFillLayer(
@@ -1295,37 +1634,38 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
         maximumZoomLevel: Double?,
         filter: String?,
         enableInteraction: Bool,
-        properties: [String: String]
+        properties: [String: Any]
     ) -> Result<Void, MethodCallError> {
-        if let style = mapView.style {
-            if let source = style.source(withIdentifier: sourceId) {
-                let layer = MLNFillStyleLayer(identifier: layerId, source: source)
-                LayerPropertyConverter.addFillProperties(fillLayer: layer, properties: properties)
-                if let sourceLayerIdentifier = sourceLayerIdentifier {
-                    layer.sourceLayerIdentifier = sourceLayerIdentifier
-                }
-                if let minimumZoomLevel = minimumZoomLevel {
-                    layer.minimumZoomLevel = Float(minimumZoomLevel)
-                }
-                if let maximumZoomLevel = maximumZoomLevel {
-                    layer.maximumZoomLevel = Float(maximumZoomLevel)
-                }
-                if let filter = filter {
-                    if case let .failure(error) = setFilter(layer, filter) {
-                        return .failure(error)
-                    }
-                }
-                if let id = belowLayerId, let belowLayer = style.layer(withIdentifier: id) {
-                    style.insertLayer(layer, below: belowLayer)
-                } else {
-                    style.addLayer(layer)
-                }
-                if enableInteraction {
-                    interactiveFeatureLayerIds.insert(layerId)
+        switch validateBeforeLayerAdd(sourceId: sourceId, layerId: layerId) {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let (style, source)):
+            let layer = MLNFillStyleLayer(identifier: layerId, source: source)
+            LayerPropertyConverter.addFillProperties(fillLayer: layer, properties: properties)
+            if let sourceLayerIdentifier = sourceLayerIdentifier {
+                layer.sourceLayerIdentifier = sourceLayerIdentifier
+            }
+            if let minimumZoomLevel = minimumZoomLevel {
+                layer.minimumZoomLevel = Float(minimumZoomLevel)
+            }
+            if let maximumZoomLevel = maximumZoomLevel {
+                layer.maximumZoomLevel = Float(maximumZoomLevel)
+            }
+            if let filter = filter {
+                if case let .failure(error) = setFilter(layer, filter) {
+                    return .failure(error)
                 }
             }
+            if let id = belowLayerId, let belowLayer = style.layer(withIdentifier: id) {
+                style.insertLayer(layer, below: belowLayer)
+            } else {
+                style.addLayer(layer)
+            }
+            if enableInteraction {
+                interactiveFeatureLayerIds.insert(layerId)
+            }
+            return .success(())
         }
-        return .success(())
     }
 
     func addFillExtrusionLayer(
@@ -1337,41 +1677,44 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
         maximumZoomLevel: Double?,
         filter: String?,
         enableInteraction: Bool,
-        properties: [String: String]
+        properties: [String: Any]
     ) -> Result<Void, MethodCallError> {
-        if let style = mapView.style {
-            if let source = style.source(withIdentifier: sourceId) {
-                let layer = MLNFillExtrusionStyleLayer(identifier: layerId, source: source)
-                LayerPropertyConverter.addFillExtrusionProperties(
-                    fillExtrusionLayer: layer,
-                    properties: properties
-                )
-                if let sourceLayerIdentifier = sourceLayerIdentifier {
-                    layer.sourceLayerIdentifier = sourceLayerIdentifier
-                }
-                if let minimumZoomLevel = minimumZoomLevel {
-                    layer.minimumZoomLevel = Float(minimumZoomLevel)
-                }
-                if let maximumZoomLevel = maximumZoomLevel {
-                    layer.maximumZoomLevel = Float(maximumZoomLevel)
-                }
-                if let filter = filter {
-                    if case let .failure(error) = setFilter(layer, filter) {
-                        return .failure(error)
-                    }
-                }
-                if let id = belowLayerId, let belowLayer = style.layer(withIdentifier: id) {
-                    style.insertLayer(layer, below: belowLayer)
-                } else {
-                    style.addLayer(layer)
-                }
-                if enableInteraction {
-                    interactiveFeatureLayerIds.insert(layerId)
+        switch validateBeforeLayerAdd(sourceId: sourceId, layerId: layerId) {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let (style, source)):
+            let layer = MLNFillExtrusionStyleLayer(identifier: layerId, source: source)
+            LayerPropertyConverter.addFillExtrusionProperties(
+                fillExtrusionLayer: layer,
+                properties: properties
+            )
+            if let sourceLayerIdentifier = sourceLayerIdentifier {
+                layer.sourceLayerIdentifier = sourceLayerIdentifier
+            }
+            if let minimumZoomLevel = minimumZoomLevel {
+                layer.minimumZoomLevel = Float(minimumZoomLevel)
+            }
+            if let maximumZoomLevel = maximumZoomLevel {
+                layer.maximumZoomLevel = Float(maximumZoomLevel)
+            }
+            if let filter = filter {
+                if case let .failure(error) = setFilter(layer, filter) {
+                    return .failure(error)
                 }
             }
+            if let id = belowLayerId, let belowLayer = style.layer(withIdentifier: id) {
+                style.insertLayer(layer, below: belowLayer)
+            } else {
+                style.addLayer(layer)
+            }
+            if enableInteraction {
+                interactiveFeatureLayerIds.insert(layerId)
+            }
+            return .success(())
         }
-        return .success(())
     }
+
+
 
     func addCircleLayer(
         sourceId: String,
@@ -1382,40 +1725,41 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
         maximumZoomLevel: Double?,
         filter: String?,
         enableInteraction: Bool,
-        properties: [String: String]
+        properties: [String: Any]
     ) -> Result<Void, MethodCallError> {
-        if let style = mapView.style {
-            if let source = style.source(withIdentifier: sourceId) {
-                let layer = MLNCircleStyleLayer(identifier: layerId, source: source)
-                LayerPropertyConverter.addCircleProperties(
-                    circleLayer: layer,
-                    properties: properties
-                )
-                if let sourceLayerIdentifier = sourceLayerIdentifier {
-                    layer.sourceLayerIdentifier = sourceLayerIdentifier
-                }
-                if let minimumZoomLevel = minimumZoomLevel {
-                    layer.minimumZoomLevel = Float(minimumZoomLevel)
-                }
-                if let maximumZoomLevel = maximumZoomLevel {
-                    layer.maximumZoomLevel = Float(maximumZoomLevel)
-                }
-                if let filter = filter {
-                    if case let .failure(error) = setFilter(layer, filter) {
-                        return .failure(error)
-                    }
-                }
-                if let id = belowLayerId, let belowLayer = style.layer(withIdentifier: id) {
-                    style.insertLayer(layer, below: belowLayer)
-                } else {
-                    style.addLayer(layer)
-                }
-                if enableInteraction {
-                    interactiveFeatureLayerIds.insert(layerId)
+        switch validateBeforeLayerAdd(sourceId: sourceId, layerId: layerId) {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let (style, source)):
+            let layer = MLNCircleStyleLayer(identifier: layerId, source: source)
+            LayerPropertyConverter.addCircleProperties(
+                circleLayer: layer,
+                properties: properties
+            )
+            if let sourceLayerIdentifier = sourceLayerIdentifier {
+                layer.sourceLayerIdentifier = sourceLayerIdentifier
+            }
+            if let minimumZoomLevel = minimumZoomLevel {
+                layer.minimumZoomLevel = Float(minimumZoomLevel)
+            }
+            if let maximumZoomLevel = maximumZoomLevel {
+                layer.maximumZoomLevel = Float(maximumZoomLevel)
+            }
+            if let filter = filter {
+                if case let .failure(error) = setFilter(layer, filter) {
+                    return .failure(error)
                 }
             }
+            if let id = belowLayerId, let belowLayer = style.layer(withIdentifier: id) {
+                style.insertLayer(layer, below: belowLayer)
+            } else {
+                style.addLayer(layer)
+            }
+            if enableInteraction {
+                interactiveFeatureLayerIds.insert(layerId)
+            }
+            return .success(())
         }
-        return .success(())
     }
 
     func setFilter(_ layer: MLNStyleLayer, _ filter: String) -> Result<Void, MethodCallError> {
@@ -1447,27 +1791,29 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
         belowLayerId: String?,
         minimumZoomLevel: Double?,
         maximumZoomLevel: Double?,
-        properties: [String: String]
-    ) {
-        if let style = mapView.style {
-            if let source = style.source(withIdentifier: sourceId) {
-                let layer = MLNHillshadeStyleLayer(identifier: layerId, source: source)
-                LayerPropertyConverter.addHillshadeProperties(
-                    hillshadeLayer: layer,
-                    properties: properties
-                )
-                if let minimumZoomLevel = minimumZoomLevel {
-                    layer.minimumZoomLevel = Float(minimumZoomLevel)
-                }
-                if let maximumZoomLevel = maximumZoomLevel {
-                    layer.maximumZoomLevel = Float(maximumZoomLevel)
-                }
-                if let id = belowLayerId, let belowLayer = style.layer(withIdentifier: id) {
-                    style.insertLayer(layer, below: belowLayer)
-                } else {
-                    style.addLayer(layer)
-                }
+        properties: [String: Any]
+    ) -> Result<Void, MethodCallError> {
+        switch validateBeforeLayerAdd(sourceId: sourceId, layerId: layerId) {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let (style, source)):
+            let layer = MLNHillshadeStyleLayer(identifier: layerId, source: source)
+            LayerPropertyConverter.addHillshadeProperties(
+                hillshadeLayer: layer,
+                properties: properties
+            )
+            if let minimumZoomLevel = minimumZoomLevel {
+                layer.minimumZoomLevel = Float(minimumZoomLevel)
             }
+            if let maximumZoomLevel = maximumZoomLevel {
+                layer.maximumZoomLevel = Float(maximumZoomLevel)
+            }
+            if let id = belowLayerId, let belowLayer = style.layer(withIdentifier: id) {
+                style.insertLayer(layer, below: belowLayer)
+            } else {
+                style.addLayer(layer)
+            }
+            return .success(())
         }
     }
 
@@ -1477,27 +1823,29 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
         belowLayerId: String?,
         minimumZoomLevel: Double?,
         maximumZoomLevel: Double?,
-        properties: [String: String]
-    ) {
-        if let style = mapView.style {
-            if let source = style.source(withIdentifier: sourceId) {
-                let layer = MLNHeatmapStyleLayer(identifier: layerId, source: source)
-                LayerPropertyConverter.addHeatmapProperties(
-                    heatmapLayer: layer,
-                    properties: properties
-                )
-                if let minimumZoomLevel = minimumZoomLevel {
-                    layer.minimumZoomLevel = Float(minimumZoomLevel)
-                }
-                if let maximumZoomLevel = maximumZoomLevel {
-                    layer.maximumZoomLevel = Float(maximumZoomLevel)
-                }
-                if let id = belowLayerId, let belowLayer = style.layer(withIdentifier: id) {
-                    style.insertLayer(layer, below: belowLayer)
-                } else {
-                    style.addLayer(layer)
-                }
+        properties: [String: Any]
+    ) -> Result<Void, MethodCallError> {
+        switch validateBeforeLayerAdd(sourceId: sourceId, layerId: layerId) {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let (style, source)):
+            let layer = MLNHeatmapStyleLayer(identifier: layerId, source: source)
+            LayerPropertyConverter.addHeatmapProperties(
+                heatmapLayer: layer,
+                properties: properties
+            )
+            if let minimumZoomLevel = minimumZoomLevel {
+                layer.minimumZoomLevel = Float(minimumZoomLevel)
             }
+            if let maximumZoomLevel = maximumZoomLevel {
+                layer.maximumZoomLevel = Float(maximumZoomLevel)
+            }
+            if let id = belowLayerId, let belowLayer = style.layer(withIdentifier: id) {
+                style.insertLayer(layer, below: belowLayer)
+            } else {
+                style.addLayer(layer)
+            }
+            return .success(())
         }
     }
 
@@ -1507,68 +1855,84 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
         belowLayerId: String?,
         minimumZoomLevel: Double?,
         maximumZoomLevel: Double?,
-        properties: [String: String]
-    ) {
-        if let style = mapView.style {
-            if let source = style.source(withIdentifier: sourceId) {
-                let layer = MLNRasterStyleLayer(identifier: layerId, source: source)
-                LayerPropertyConverter.addRasterProperties(
-                    rasterLayer: layer,
-                    properties: properties
-                )
-                if let minimumZoomLevel = minimumZoomLevel {
-                    layer.minimumZoomLevel = Float(minimumZoomLevel)
-                }
-                if let maximumZoomLevel = maximumZoomLevel {
-                    layer.maximumZoomLevel = Float(maximumZoomLevel)
-                }
-                if let id = belowLayerId, let belowLayer = style.layer(withIdentifier: id) {
-                    style.insertLayer(layer, below: belowLayer)
-                } else {
-                    style.addLayer(layer)
-                }
+        properties: [String: Any]
+    )  -> Result<Void, MethodCallError>  {
+        switch validateBeforeLayerAdd(sourceId: sourceId, layerId: layerId) {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let (style, source)):
+            let layer = MLNRasterStyleLayer(identifier: layerId, source: source)
+            LayerPropertyConverter.addRasterProperties(
+                rasterLayer: layer,
+                properties: properties
+            )
+            if let minimumZoomLevel = minimumZoomLevel {
+                layer.minimumZoomLevel = Float(minimumZoomLevel)
             }
+            if let maximumZoomLevel = maximumZoomLevel {
+                layer.maximumZoomLevel = Float(maximumZoomLevel)
+            }
+            if let id = belowLayerId, let belowLayer = style.layer(withIdentifier: id) {
+                style.insertLayer(layer, below: belowLayer)
+            } else {
+                style.addLayer(layer)
+            }
+            return .success(())
         }
     }
 
-    func addSource(sourceId: String, properties: [String: Any]) {
-        if let style = mapView.style, let type = properties["type"] as? String {
-            var source: MLNSource?
-
-            switch type {
-            case "vector":
-                source = SourcePropertyConverter.buildVectorTileSource(
-                    identifier: sourceId,
-                    properties: properties
-                )
-            case "raster":
-                source = SourcePropertyConverter.buildRasterTileSource(
-                    identifier: sourceId,
-                    properties: properties
-                )
-            case "raster-dem":
-                source = SourcePropertyConverter.buildRasterDemSource(
-                    identifier: sourceId,
-                    properties: properties
-                )
-            case "image":
-                source = SourcePropertyConverter.buildImageSource(
-                    identifier: sourceId,
-                    properties: properties
-                )
-            case "geojson":
-                source = SourcePropertyConverter.buildShapeSource(
-                    identifier: sourceId,
-                    properties: properties
-                )
-            default:
-                // unsupported source type
-                source = nil
-            }
-            if let source = source {
-                style.addSource(source)
-            }
+    func addSource(sourceId: String, properties: [String: Any]) -> Result<Void, MethodCallError> {
+        guard let style = mapView.style else {
+            return .failure(.styleNotFound)
         }
+        guard style.source(withIdentifier: sourceId) == nil else {
+            return .failure(.sourceAlreadyExists(sourceId: sourceId))
+        }
+        guard let type = properties["type"] as? String else {
+            return .failure(.invalidSourceType(
+                details: "Source '\(sourceId)' does not have a type."
+            ))
+        }
+
+        var source: MLNSource?
+        switch type {
+        case "vector":
+            source = SourcePropertyConverter.buildVectorTileSource(
+                identifier: sourceId,
+                properties: properties
+            )
+        case "raster":
+            source = SourcePropertyConverter.buildRasterTileSource(
+                identifier: sourceId,
+                properties: properties
+            )
+        case "raster-dem":
+            source = SourcePropertyConverter.buildRasterDemSource(
+                identifier: sourceId,
+                properties: properties
+            )
+        case "image":
+            source = SourcePropertyConverter.buildImageSource(
+                identifier: sourceId,
+                properties: properties
+            )
+        case "geojson":
+            source = SourcePropertyConverter.buildShapeSource(
+                identifier: sourceId,
+                properties: properties
+            )
+        default:
+            // unsupported source type
+            source = nil
+        }
+        if let source = source {
+            style.addSource(source)
+            return .success(())
+        }
+        return .failure(.invalidSourceType(
+            details: "Source '\(sourceId)' does not support type '\(type)'."
+        ))
+
     }
 
     func mapViewDidBecomeIdle(_: MLNMapView) {
@@ -1592,7 +1956,7 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
         }
     }
 
-    func mapView(_ mapView: MLNMapView, regionDidChangeAnimated _: Bool) {
+    func mapView(_ mapView: MLNMapView, regionDidChangeAnimated animated: Bool) {
         let arguments = trackCameraPosition ? [
             "position": getCamera()?.toDict(mapView: mapView)
         ] : [:]
@@ -1601,40 +1965,64 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
         }
     }
 
-    func addSourceGeojson(sourceId: String, geojson: String) {
-        do {
+    func addSourceGeojson(sourceId: String, geojson: String) -> Result<Void, MethodCallError> {
+        do{
+            guard let style = mapView.style else {
+                return .failure(.styleNotFound)
+            }
+            guard style.source(withIdentifier: sourceId) == nil else {
+                return .failure(.sourceAlreadyExists(sourceId: sourceId))
+            }
+
             let parsed = try MLNShape(
                 data: geojson.data(using: .utf8)!,
                 encoding: String.Encoding.utf8.rawValue
             )
             let source = MLNShapeSource(identifier: sourceId, shape: parsed, options: [:])
             addedShapesByLayer[sourceId] = parsed
-            mapView.style?.addSource(source)
-            print(source)
-        } catch {}
+            style.addSource(source)
+            return .success(())
+        } catch {
+            return .failure(.geojsonParseError(sourceId: sourceId))
+        }
     }
 
-    func setSource(sourceId: String, geojson: String) {
-        do {
+    func setSource(sourceId: String, geojson: String) -> Result<Void, MethodCallError> {
+        guard let style = mapView.style else {
+            return .failure(.styleNotFound)
+        }
+
+        do{
             let parsed = try MLNShape(
                 data: geojson.data(using: .utf8)!,
                 encoding: String.Encoding.utf8.rawValue
             )
-            if let source = mapView.style?.source(withIdentifier: sourceId) as? MLNShapeSource {
-                addedShapesByLayer[sourceId] = parsed
-                source.shape = parsed
+            guard let source = style.source(withIdentifier: sourceId) as? MLNShapeSource else {
+                return .failure(.sourceNotFound(sourceId: sourceId))
             }
-        } catch {}
+            addedShapesByLayer[sourceId] = parsed
+            source.shape = parsed
+            return .success(())
+        }catch{
+            return .failure(.geojsonParseError(sourceId: sourceId))
+        }
+
     }
 
-    func setFeature(sourceId: String, geojsonFeature: String) {
+
+    func setFeature(sourceId: String, geojsonFeature: String) -> Result<Void, MethodCallError> {
+        guard let style = mapView.style else {
+            return .failure(.styleNotFound)
+        }
         do {
             let newShape = try MLNShape(
                 data: geojsonFeature.data(using: .utf8)!,
                 encoding: String.Encoding.utf8.rawValue
             )
-            if let source = mapView.style?.source(withIdentifier: sourceId) as? MLNShapeSource,
-               let shape = addedShapesByLayer[sourceId] as? MLNShapeCollectionFeature,
+            guard let source = style.source(withIdentifier: sourceId) as? MLNShapeSource else {
+                return .failure(.sourceNotFound(sourceId: sourceId))
+            }
+            if let shape = addedShapesByLayer[sourceId] as? MLNShapeCollectionFeature,
                let feature = newShape as? MLNShape & MLNFeature
             {
                 if let index = shape.shapes
@@ -1656,16 +2044,24 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
                 }
 
                 addedShapesByLayer[sourceId] = source.shape
+                return .success(())
             }
+            return .failure(.genericError(details: "Failed to set feature for sourceId \(sourceId)"))
 
-        } catch {}
+        } catch {
+            return .failure(.geojsonParseError(sourceId: sourceId))
+        }
     }
 
     /*
      *  MapLibreMapOptionsSink
      */
     func setCameraTargetBounds(bounds: MLNCoordinateBounds?) {
-        cameraTargetBounds = bounds
+        let bounds = bounds ?? MLNCoordinateBounds(
+            sw: CLLocationCoordinate2D(latitude: -90, longitude: -180),
+            ne: CLLocationCoordinate2D(latitude: 90, longitude: 180)
+        )
+        mapView.maximumScreenBounds = bounds;
     }
 
     func setCompassEnabled(compassEnabled: Bool) {
@@ -1673,39 +2069,66 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
         mapView.compassView.isHidden = !compassEnabled
     }
 
-    func setMinMaxZoomPreference(min: Double, max: Double) {
-        mapView.minimumZoomLevel = min
-        mapView.maximumZoomLevel = max
+    func setMinMaxZoomPreference(min: Double?, max: Double?) {
+        // Use MapLibre defaults (0 for min, 22 for max) when unbounded (nil)
+        let minZoom = min ?? 0.0
+        let maxZoom = max ?? 22.0
+        
+        mapView.minimumZoomLevel = minZoom
+        mapView.maximumZoomLevel = maxZoom
     }
 
-    func setStyleString(styleString: String) {
-        // Check if json, url, absolute path or asset path:
+    private static func styleStringIsJSON(_ styleString: String) -> Bool {
+        return styleString.hasPrefix("{") || styleString.hasPrefix("[")
+    }
+
+    private static func styleStringAsURL(
+        _ styleString: String,
+        registrar: FlutterPluginRegistrar
+    ) -> URL? {
         if styleString.isEmpty {
-            NSLog("setStyleString - string empty")
-        } else if styleString.hasPrefix("{") || styleString.hasPrefix("[") {
-            // Currently the iOS MapLibre SDK does not have a builder for json.
-            NSLog("setStyleString - JSON style currently not supported")
+            NSLog("styleStringAsURL - style string is empty, ignoring")
+            return nil
+        } else if styleStringIsJSON(styleString) {
+            return nil
         } else if styleString.hasPrefix("/") {
             // Absolute path
-            mapView.styleURL = URL(fileURLWithPath: styleString, isDirectory: false)
-        } else if
-            !styleString.hasPrefix("http://"),
+            return URL(fileURLWithPath: styleString, isDirectory: false)
+        } else if !styleString.hasPrefix("http://"),
             !styleString.hasPrefix("https://"),
             !styleString.hasPrefix("mapbox://")
         {
             // We are assuming that the style will be loaded from an asset here.
             let assetPath = registrar.lookupKey(forAsset: styleString)
-            mapView.styleURL = URL(string: assetPath, relativeTo: Bundle.main.resourceURL)
-
+            return URL(string: assetPath, relativeTo: Bundle.main.resourceURL)
         } else if (styleString.hasPrefix("file://")) {
-            if let path = Bundle.main.path(forResource: styleString.deletingPrefix("file://"), ofType: "json") {
-                let url = URL(fileURLWithPath: path)
-                mapView.styleURL = url
+            if let path = Bundle.main.path(
+                forResource: styleString.deletingPrefix("file://"),
+                ofType: "json"
+            ) {
+                return URL(fileURLWithPath: path)
             } else {
-                NSLog("setStyleString - Path not found")
+                NSLog(
+                    "styleStringAsURL - path not found: \(styleString), ignoring"
+                )
+                return nil
             }
         } else {
-            mapView.styleURL = URL(string: styleString)
+            return URL(string: styleString)
+        }
+    }
+
+    func setStyleString(styleString: String) {
+        interactiveFeatureLayerIds.removeAll()
+        addedShapesByLayer.removeAll()
+        
+        if Self.styleStringIsJSON(styleString) {
+            mapView.styleJSON = styleString
+        } else if let url = Self.styleStringAsURL(
+            styleString,
+            registrar: registrar
+        ) {
+            mapView.styleURL = url;
         }
     }
 
@@ -1742,6 +2165,18 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
         mapView.userTrackingMode = myLocationTrackingMode
     }
 
+    func setLocationEngineProperties(enableHighAccuracy: Bool, distanceFilter: Double) {
+        guard let locationManager = mapView.locationManager else { return }
+        let accuracy = enableHighAccuracy
+            ? kCLLocationAccuracyBest
+            : kCLLocationAccuracyHundredMeters
+        let filter = distanceFilter > 0
+            ? distanceFilter
+            : kCLDistanceFilterNone
+        locationManager.setDesiredAccuracy?(accuracy)
+        locationManager.setDistanceFilter?(filter)
+    }
+
     func setMyLocationRenderMode(myLocationRenderMode: MyLocationRenderMode) {
         switch myLocationRenderMode {
         case .Normal:
@@ -1751,6 +2186,14 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
         case .Gps:
             NSLog("RenderMode.GPS currently not supported")
         }
+    }
+
+    func setLogoEnabled(logoEnabled: Bool) {
+        mapView.logoView.isHidden = !logoEnabled
+    }
+
+    func setLogoViewPosition(position: MLNOrnamentPosition) {
+        mapView.logoViewPosition = position
     }
 
     func setLogoViewMargins(x: Double, y: Double) {
@@ -1771,6 +2214,10 @@ class MapLibreMapController: NSObject, FlutterPlatformView, MLNMapViewDelegate, 
 
     func setAttributionButtonPosition(position: MLNOrnamentPosition) {
         mapView.attributionButtonPosition = position
+    }
+
+    func setFeatureTapsTriggersMapClick(triggers: Bool) {
+        featureTapsTriggersMapClick = triggers
     }
 }
 

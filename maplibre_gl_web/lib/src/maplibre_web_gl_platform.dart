@@ -2,26 +2,35 @@ part of '../maplibre_gl_web.dart';
 
 class MapLibreMapController extends MapLibrePlatform
     implements MapLibreMapOptionsSink {
-  late html.DivElement _mapElement;
+  late web.HTMLDivElement _mapElement;
 
   late Map<String, dynamic> _creationParams;
   late MapLibreMap _map;
-  bool _mapReady = false;
   dynamic _draggedFeatureId;
   LatLng? _dragOrigin;
   LatLng? _dragPrevious;
   bool _dragEnabled = true;
+  bool _featureTapsTriggersMapClick = false;
   final _addedFeaturesByLayer = <String, FeatureCollection>{};
+  final _hoveredFeatureIdsByLayer = <String, List<dynamic>>{};
+  Set<String>? _assetManifest;
 
   final _interactiveFeatureLayerIds = <String>{};
+  final _mapSubscriptions = <Subscription>[];
 
   bool _trackCameraPosition = false;
   GeolocateControl? _geolocateControl;
+  bool _enableHighAccuracy = false;
+  int _maximumAge = 0;
+  int _timeout = 0;
+  bool _trackUserLocation = false;
   LatLng? _myLastLocation;
 
   String? _navigationControlPosition;
   NavigationControl? _navigationControl;
   AttributionControl? _attributionControl;
+  ScaleControl? _scaleControl;
+  String? _scaleControlPosition;
   Timer? lastResizeObserverTimer;
 
   @override
@@ -39,20 +48,24 @@ class MapLibreMapController extends MapLibrePlatform
 
   @override
   void dispose() {
-    super.dispose();
+    for (final sub in _mapSubscriptions) {
+      sub.unsubscribe();
+    }
+    _mapSubscriptions.clear();
     _map.remove();
+    super.dispose();
   }
 
   void _registerViewFactory(Function(int) callback, int identifier) {
-    // ignore: undefined_prefixed_name
-    uiweb.platformViewRegistry.registerViewFactory(
+    ui_web.platformViewRegistry.registerViewFactory(
       'plugins.flutter.io/maplibre_gl_$identifier',
       (int viewId) {
         _mapElement =
-            html.DivElement()
+            (web.document.createElement('div') as web.HTMLDivElement)
               ..style.position = 'absolute'
               ..style.top = '0'
               ..style.bottom = '0'
+              ..style.height = '100%'
               ..style.width = '100%';
         callback(viewId);
         return _mapElement;
@@ -62,66 +75,108 @@ class MapLibreMapController extends MapLibrePlatform
 
   @override
   Future<void> initPlatform(int id) async {
-    if (_creationParams.containsKey('initialCameraPosition')) {
-      final camera = _creationParams['initialCameraPosition'];
-      _dragEnabled = _creationParams['dragEnabled'] ?? true;
+    final camera =
+        _creationParams['initialCameraPosition'] as Map<String, dynamic>?;
+    final styleString = _sanitizeStyleObject(_creationParams['styleString']);
+    _dragEnabled = _creationParams['dragEnabled'] ?? true;
 
-      _map = MapLibreMap(
-        MapOptions(
-          container: _mapElement,
-          style: _creationParams['styleString'],
-          center: LngLat(camera['target'][1], camera['target'][0]),
-          zoom: camera['zoom'],
-          bearing: camera['bearing'],
-          pitch: camera['tilt'],
-          preserveDrawingBuffer: _creationParams['webPreserveDrawingBuffer'],
-          attributionControl: false, //avoid duplicate control
-        ),
-      );
-      _map.on('load', _onStyleLoaded);
-      _map.on('click', _onMapClick);
-      // long click not available in web, so it is mapped to double click
-      _map.on('dblclick', _onMapLongClick);
-      _map.on('movestart', _onCameraMoveStarted);
-      _map.on('move', _onCameraMove);
-      _map.on('moveend', _onCameraIdle);
-      _map.on('resize', (_) => _onMapResize());
-      _map.on('styleimagemissing', _loadFromAssets);
-      if (_dragEnabled) {
-        _map.on('mouseup', _onMouseUp);
-        _map.on('mousemove', _onMouseMove);
-      }
-
-      _initResizeObserver();
+    _map = MapLibreMap(
+      MapOptions(
+        container: _mapElement,
+        center:
+            (camera != null)
+                ? LngLat(camera['target'][1], camera['target'][0])
+                : null,
+        zoom: camera?['zoom'],
+        bearing: camera?['bearing'],
+        pitch: camera?['tilt'],
+        style: styleString,
+        preserveDrawingBuffer: _creationParams['webPreserveDrawingBuffer'],
+        attributionControl: false, //avoid duplicate control
+      ),
+    );
+    _mapSubscriptions.add(_map.on('style.load', _onStyleLoaded));
+    _mapSubscriptions.add(_map.on('click', _onMapClick));
+    // long click not available in web, so it is mapped to double click
+    _mapSubscriptions.add(_map.on('dblclick', _onMapLongClick));
+    _mapSubscriptions.add(_map.on('movestart', _onCameraMoveStarted));
+    _mapSubscriptions.add(_map.on('move', _onCameraMove));
+    _mapSubscriptions.add(_map.on('moveend', _onCameraIdle));
+    _mapSubscriptions.add(_map.on('resize', (_) => _onMapResize()));
+    _mapSubscriptions.add(_map.on('styleimagemissing', _loadFromAssets));
+    if (_dragEnabled) {
+      _mapSubscriptions.add(_map.on('mouseup', _onMouseUp));
+      _mapSubscriptions.add(_map.on('mousemove', _onMouseMove));
     }
-    Convert.interpretMapLibreMapOptions(_creationParams['options'], this);
+    // Always listen to mousemove for general map mouse move events
+    _mapSubscriptions.add(_map.on('mousemove', _onMapMouseMove));
+
+    _initResizeObserver();
+
+    final options = _creationParams['options'] ?? {};
+    Convert.interpretMapLibreMapOptions(options, this, ignoreStyle: true);
   }
 
   void _initResizeObserver() {
-    final resizeObserver = html.ResizeObserver((entries, observer) {
-      // The resize observer might be called a lot of times when the user resizes the browser window with the mouse for example.
-      // Due to the fact that the resize call is quite expensive it should not be called for every triggered event but only the last one, like "onMoveEnd".
-      // But because there is no event type for the end, there is only the option to spawn timers and cancel the previous ones if they get overwritten by a new event.
-      lastResizeObserverTimer?.cancel();
-      lastResizeObserverTimer = Timer(const Duration(milliseconds: 50), () {
-        _onMapResize();
-      });
-    });
-    resizeObserver.observe(html.document.body!);
+    final resizeObserver = web.ResizeObserver(
+      ((JSAny entries, JSAny observer) {
+        // The resize observer might be called a lot of times when the user resizes the browser window with the mouse for example.
+        // Due to the fact that the resize call is quite expensive it should not be called for every triggered event but only the last one, like "onMoveEnd".
+        // But because there is no event type for the end, there is only the option to spawn timers and cancel the previous ones if they get overwritten by a new event.
+        lastResizeObserverTimer?.cancel();
+        lastResizeObserverTimer = Timer(const Duration(milliseconds: 50), () {
+          _onMapResize();
+        });
+      }).toJS,
+    );
+    resizeObserver.observe(_mapElement);
+  }
+
+  Future<Set<String>> _loadAssetManifest() async {
+    if (_assetManifest != null) return _assetManifest!;
+
+    try {
+      final assetManifest = await AssetManifest.loadFromAssetBundle(rootBundle);
+      final assets = assetManifest.listAssets();
+      _assetManifest = assets.toSet();
+    } catch (_) {
+      // If the manifest can't be read, assume no declared assets
+      _assetManifest = <String>{};
+    }
+
+    return _assetManifest!;
   }
 
   Future<void> _loadFromAssets(Event event) async {
     final imagePath = event.id;
-    final bytes = await rootBundle.load(imagePath);
-    await addImage(imagePath, bytes.buffer.asUint8List());
+
+    // Check if the image is already added
+    if (_map.hasImage(imagePath)) return;
+
+    // Check if the image is declared in the assets loaded
+    final manifest = await _loadAssetManifest();
+    if (!manifest.contains(imagePath) &&
+        !manifest.contains('assets/$imagePath')) {
+      return;
+    }
+
+    try {
+      final bytes = await rootBundle.load(imagePath);
+      await addImage(imagePath, bytes.buffer.asUint8List());
+    } catch (_) {
+      // If it still fails, ignore so MapLibre can continue without the image.
+    }
   }
 
-  _onMouseDown(Event e) {
-    final isDraggable = e.features[0].properties['draggable'];
+  void _onMouseDown(Event e, String? layerId) {
+    // Check if there are features under the mouse cursor
+    if (e.features.isEmpty) return;
+
+    final isDraggable = e.features.first.getProperty('draggable');
     if (isDraggable != null && isDraggable) {
       // Prevent the default map drag behavior.
       e.preventDefault();
-      _draggedFeatureId = e.features[0].id;
+      _draggedFeatureId = e.features.first.id;
       _map.getCanvas().style.cursor = 'grabbing';
       final coords = e.lngLat;
       _dragOrigin = LatLng(coords.lat as double, coords.lng as double);
@@ -179,11 +234,18 @@ class MapLibreMapController extends MapLibrePlatform
     }
   }
 
+  _onMapMouseMove(Event e) {
+    // Simple mouse move event - just provides position
+    onMapMouseMovePlatform({
+      'point': Point<double>(e.point.x.toDouble(), e.point.y.toDouble()),
+      'latLng': LatLng(e.lngLat.lat.toDouble(), e.lngLat.lng.toDouble()),
+    });
+  }
+
   @override
   Future<CameraPosition?> updateMapOptions(
     Map<String, dynamic> optionsUpdate,
   ) async {
-    // FIX: why is called indefinitely? (map_ui page)
     Convert.interpretMapLibreMapOptions(optionsUpdate, this);
     return _getCameraPosition();
   }
@@ -193,18 +255,19 @@ class MapLibreMapController extends MapLibrePlatform
     CameraUpdate cameraUpdate, {
     Duration? duration,
   }) async {
-    final cameraOptions = Convert.toCameraOptions(cameraUpdate, _map).jsObject;
+    final cameraOptions = Convert.toCameraOptions(cameraUpdate, _map);
 
-    final around = getProperty(cameraOptions, 'around');
-    final bearing = getProperty(cameraOptions, 'bearing');
-    final center = getProperty(cameraOptions, 'center');
-    final pitch = getProperty(cameraOptions, 'pitch');
-    final zoom = getProperty(cameraOptions, 'zoom');
+    // Use the existing CameraOptions wrapper which has proper WASM-compatible accessors
+    final around = cameraOptions.around;
+    final bearing = cameraOptions.bearing;
+    final center = cameraOptions.center;
+    final pitch = cameraOptions.pitch;
+    final zoom = cameraOptions.zoom;
 
     _map.flyTo({
-      if (around != null) 'around': around,
+      if (around != null) 'around': around.jsObject,
       if (bearing != null) 'bearing': bearing,
-      if (center != null) 'center': center,
+      if (center != null) 'center': center.jsObject,
       if (pitch != null) 'pitch': pitch,
       if (zoom != null) 'zoom': zoom,
       if (duration != null) 'duration': duration.inMilliseconds,
@@ -229,9 +292,7 @@ class MapLibreMapController extends MapLibrePlatform
 
   @override
   Future<void> matchMapLanguageWithDeviceDefault() async {
-    // Fix in https://github.com/maplibre/flutter-maplibre-gl/issues/263
-    // ignore: deprecated_member_use
-    setMapLanguage(ui.window.locale.languageCode);
+    setMapLanguage(ui.PlatformDispatcher.instance.locale.languageCode);
   }
 
   @override
@@ -278,11 +339,123 @@ class MapLibreMapController extends MapLibrePlatform
   }
 
   @override
-  Future<List> queryRenderedFeatures(
+  Future<void> setMaximumFps(int fps) async {
+    // Web implementation: MapLibre GL JS doesn't have direct FPS control
+    // We can implement this by controlling render frequency if needed
+    print('setMaximumFps not fully supported in web, fps: $fps');
+    // For future implementation, we could use requestAnimationFrame throttling
+  }
+
+  @override
+  Future<void> forceOnlineMode() async {
+    // Web implementation: Force online mode
+    // In web, we can ensure network requests are enabled
+    print('forceOnlineMode called in web');
+    // This is mostly a no-op in web as it's always online
+  }
+
+  @override
+  Future<bool> easeCamera(
+    CameraUpdate cameraUpdate, {
+    Duration? duration,
+    CameraAnimationInterpolation? interpolation,
+  }) async {
+    final cameraOptions = Convert.toCameraOptions(cameraUpdate, _map);
+    final around = cameraOptions.around;
+    final bearing = cameraOptions.bearing;
+    final center = cameraOptions.center;
+    final pitch = cameraOptions.pitch;
+    final zoom = cameraOptions.zoom;
+    final easing = resolveEasing(interpolation);
+
+    _map.easeTo({
+      if (around != null) 'around': around.jsObject,
+      if (bearing != null) 'bearing': bearing,
+      if (center != null) 'center': center.jsObject,
+      if (pitch != null) 'pitch': pitch,
+      if (zoom != null) 'zoom': zoom,
+      if (duration != null) 'duration': duration.inMilliseconds,
+      if (easing != null) 'easing': easing,
+    });
+
+    return true;
+  }
+
+  @override
+  Future<CameraPosition?> queryCameraPosition() async {
+    // Web implementation: MapLibre GL JS doesn't have direct camera position query
+    print('queryCameraPosition called in web');
+    // For future implementation, we could query the map's camera state
+    throw UnimplementedError();
+  }
+
+  @override
+  Future<bool> editGeoJsonSource(String id, String data) async {
+    // Web implementation: MapLibre GL JS doesn't have direct GeoJSON source editing
+    print('editGeoJsonSource called in web, id: $id');
+    // For future implementation, we could use MapLibre GL JS source methods
+    throw UnimplementedError();
+  }
+
+  @override
+  Future<bool> editGeoJsonUrl(String id, String url) async {
+    // Web implementation: MapLibre GL JS doesn't have direct GeoJSON URL editing
+    print('editGeoJsonUrl called in web, id: $id, url: $url');
+    // For future implementation, we could use MapLibre GL JS source methods
+    throw UnimplementedError();
+  }
+
+  @override
+  Future<bool> setLayerFilter(String layerId, String filter) async {
+    // Web implementation: MapLibre GL JS doesn't have direct layer filter setting
+    print('setLayerFilter called in web, layerId: $layerId, filter: $filter');
+    // For future implementation, we could use MapLibre GL JS layer filter methods
+    throw UnimplementedError();
+  }
+
+  @override
+  Future<String?> getStyle() async {
+    final styleJs = _map.getStyle();
+    if (styleJs == null) return null;
+
+    // Convert JS object to Dart map, then to JSON string
+    final styleMap = dartify(styleJs);
+    return jsonEncode(styleMap);
+  }
+
+  @override
+  Future<void> setCustomHeaders(
+    Map<String, String> headers,
+    List<String> filter,
+  ) async {
+    // Web implementation: MapLibre GL JS doesn't have direct custom headers setting
+    print('setCustomHeaders called in web, headers: $headers, filter: $filter');
+    // For future implementation, we could use MapLibre GL JS HTTP configuration
+    throw UnimplementedError();
+  }
+
+  @override
+  Future<Map<String, String>> getCustomHeaders() async {
+    // Web implementation: MapLibre GL JS doesn't have direct custom headers retrieval
+    print('getCustomHeaders called in web');
+    // For future implementation, we could use MapLibre GL JS HTTP configuration
+    throw UnimplementedError();
+  }
+
+  @override
+  Future<List<Map<String, dynamic>>> queryRenderedFeatures(
     Point<double> point,
     List<String> layerIds,
     List<Object>? filter,
   ) async {
+    if (!_map.isStyleLoaded()) {
+      // Style is not loaded yet, return empty list
+      print(
+        'MapLibreMapController: queryRenderedFeatures, Style not loaded yet, returning empty list',
+      );
+      return [];
+    }
+
     final options = <String, dynamic>{};
     if (layerIds.isNotEmpty) {
       options['layers'] = layerIds;
@@ -292,14 +465,16 @@ class MapLibreMapController extends MapLibrePlatform
     }
 
     // avoid issues with the js point type
-    final pointAsList = [point.x, point.y];
+    final geometry = jsify([point.x, point.y]);
+    if (geometry == null) return [];
+
     return _map
-        .queryRenderedFeatures([pointAsList, pointAsList], options)
+        .queryRenderedFeatures(geometry, options)
         .map(
-          (feature) => {
+          (feature) => <String, dynamic>{
             'type': 'Feature',
             'id': feature.id,
-            'geometry': {
+            'geometry': <String, dynamic>{
               'type': feature.geometry.type,
               'coordinates': feature.geometry.coordinates,
             },
@@ -316,6 +491,14 @@ class MapLibreMapController extends MapLibrePlatform
     List<String> layerIds,
     String? filter,
   ) async {
+    if (!_map.isStyleLoaded()) {
+      // Style is not loaded yet, return empty list
+      print(
+        'MapLibreMapController: queryRenderedFeaturesInRect, Style not loaded yet, returning empty list',
+      );
+      return [];
+    }
+
     final options = <String, dynamic>{};
     if (layerIds.isNotEmpty) {
       options['layers'] = layerIds;
@@ -323,16 +506,19 @@ class MapLibreMapController extends MapLibrePlatform
     if (filter != null) {
       options['filter'] = filter;
     }
+
+    final geometry = jsify([
+      [rect.left, rect.bottom],
+      [rect.right, rect.top],
+    ]);
+    if (geometry == null) return [];
     return _map
-        .queryRenderedFeatures([
-          [rect.left, rect.bottom],
-          [rect.right, rect.top],
-        ], options)
+        .queryRenderedFeatures(geometry, options)
         .map(
-          (feature) => {
+          (feature) => <String, dynamic>{
             'type': 'Feature',
-            'id': feature.id as int?,
-            'geometry': {
+            'id': feature.id,
+            'geometry': <String, dynamic>{
               'type': feature.geometry.type,
               'coordinates': feature.geometry.coordinates,
             },
@@ -349,6 +535,14 @@ class MapLibreMapController extends MapLibrePlatform
     String? sourceLayerId,
     List<Object>? filter,
   ) async {
+    if (!_map.isStyleLoaded()) {
+      // Style is not loaded yet, return empty list
+      print(
+        'MapLibreMapController: querySourceFeatures, Style not loaded yet, returning empty list',
+      );
+      return [];
+    }
+
     final parameters = <String, dynamic>{};
 
     if (sourceLayerId != null) {
@@ -358,15 +552,15 @@ class MapLibreMapController extends MapLibrePlatform
     if (filter != null) {
       parameters['filter'] = filter;
     }
-    print(parameters);
+    print('Query source features parameters: $parameters');
 
     return _map
         .querySourceFeatures(sourceId, parameters)
         .map(
-          (feature) => {
+          (feature) => <String, dynamic>{
             'type': 'Feature',
             'id': feature.id,
-            'geometry': {
+            'geometry': <String, dynamic>{
               'type': feature.geometry.type,
               'coordinates': feature.geometry.coordinates,
             },
@@ -415,21 +609,29 @@ class MapLibreMapController extends MapLibrePlatform
   ]) async {
     final photo = decodeImage(bytes)!;
     if (!_map.hasImage(name)) {
-      _map.addImage(
+      // Convert image to RGBA format with proper byte ordering
+      final rgbaBytes = photo.convert(numChannels: 4).getBytes();
+      final data = Uint8List.fromList(rgbaBytes);
+
+      await _map.addImage(
         name,
         {
           'width': photo.width,
           'height': photo.height,
-          'data': photo.getBytes(),
+          'data': data,
         },
-        {'sdf': sdf},
+        {'sdf': sdf, 'pixelRatio': 1},
       );
+    } else {
+      print('MapLibreMapController: Image already exists on map: $name');
     }
   }
 
   @override
   Future<void> removeSource(String sourceId) async {
-    _map.removeSource(sourceId);
+    if (_map.getSource(sourceId) != null) {
+      _map.removeSource(sourceId);
+    }
   }
 
   CameraPosition? _getCameraPosition() {
@@ -445,8 +647,14 @@ class MapLibreMapController extends MapLibrePlatform
     return null;
   }
 
-  void _onStyleLoaded(_) {
-    _mapReady = true;
+  void _onStyleLoaded(data) {
+    final loaded = _map.isStyleLoaded();
+    if (!loaded) {
+      Future.delayed(const Duration(milliseconds: 100), () {
+        _onStyleLoaded(data);
+      });
+      return;
+    }
     _onMapResize();
     onMapStyleLoadedPlatform(null);
   }
@@ -463,19 +671,44 @@ class MapLibreMapController extends MapLibrePlatform
     });
   }
 
+  /// Handle map click event
+  ///
+  /// If the click intersects with any features in interactive layers, trigger
+  /// `onFeatureTappedPlatform` with the first feature's info.
+  /// Otherwise, trigger `onMapClickPlatform`.
+  ///
+  /// Both events include the click point and latLng.
   void _onMapClick(Event e) {
-    final features = _map.queryRenderedFeatures(
+    final geometry = jsify([
       [e.point.x, e.point.y],
-      {"layers": _interactiveFeatureLayerIds.toList()},
-    );
-    final payload = {
+      [e.point.x, e.point.y],
+    ]);
+    if (geometry == null) return;
+    // Query rendered features in the point box
+    final features = _map.queryRenderedFeatures(geometry);
+
+    // Keep only interactive-layer features (preserve order)
+    final filtered = features
+        .where((f) => _interactiveFeatureLayerIds.contains(f.layerId))
+        .toList(growable: false);
+
+    // Prepare common payload for both events (mapClick or featureTapped)
+    final payload = <String, dynamic>{
       'point': Point<double>(e.point.x.toDouble(), e.point.y.toDouble()),
       'latLng': LatLng(e.lngLat.lat.toDouble(), e.lngLat.lng.toDouble()),
-      if (features.isNotEmpty) "id": features.first.id,
     };
-    if (features.isNotEmpty) {
+
+    if (filtered.isNotEmpty) {
+      // Add 'first' feature info to payload
+      payload['layerId'] = filtered.first.layerId;
+      payload['id'] = filtered.first.id;
       onFeatureTappedPlatform(payload);
+      // Fire onMapClickPlatform only if featureTapsTriggersMapClick is true
+      if (_featureTapsTriggersMapClick) {
+        onMapClickPlatform(payload);
+      }
     } else {
+      // Always fire onMapClickPlatform when no feature is tapped
       onMapClickPlatform(payload);
     }
   }
@@ -514,6 +747,7 @@ class MapLibreMapController extends MapLibrePlatform
   }
 
   void _onCameraTrackingChanged(bool isTracking) {
+    _trackUserLocation = isTracking;
     if (isTracking) {
       onCameraTrackingChangedPlatform(MyLocationTrackingMode.tracking);
     } else {
@@ -525,28 +759,44 @@ class MapLibreMapController extends MapLibrePlatform
     onCameraTrackingDismissedPlatform(null);
   }
 
-  void _addGeolocateControl({bool trackUserLocation = false}) {
+  void _addGeolocateControl() {
     _removeGeolocateControl();
     _geolocateControl = GeolocateControl(
       GeolocateControlOptions(
-        positionOptions: PositionOptions(enableHighAccuracy: true),
-        trackUserLocation: trackUserLocation,
+        positionOptions: PositionOptions(
+          enableHighAccuracy: _enableHighAccuracy,
+          maximumAge: _maximumAge > 0 ? _maximumAge : null,
+          timeout: _timeout > 0 ? _timeout : null,
+        ),
+        trackUserLocation: _trackUserLocation,
         showAccuracyCircle: true,
         showUserLocation: true,
       ),
     );
     _geolocateControl!.on('geolocate', (e) {
-      _myLastLocation = LatLng(e.coords.latitude, e.coords.longitude);
+      final event = GeolocateResultEvent.fromJsObject(
+        e as GeolocateResultEventJsImpl,
+      );
+      final coords = event.coords;
+      _myLastLocation = LatLng(
+        coords.latitude.toDouble(),
+        coords.longitude.toDouble(),
+      );
       onUserLocationUpdatedPlatform(
         UserLocation(
-          position: LatLng(e.coords.latitude, e.coords.longitude),
-          altitude: e.coords.altitude,
-          bearing: e.coords.heading,
-          speed: e.coords.speed,
-          horizontalAccuracy: e.coords.accuracy,
-          verticalAccuracy: e.coords.altitudeAccuracy,
+          position: LatLng(
+            coords.latitude.toDouble(),
+            coords.longitude.toDouble(),
+          ),
+          altitude: coords.altitude?.toDouble(),
+          bearing: coords.heading?.toDouble(),
+          speed: coords.speed?.toDouble(),
+          horizontalAccuracy: coords.accuracy?.toDouble(),
+          verticalAccuracy: coords.altitudeAccuracy?.toDouble(),
           heading: null,
-          timestamp: DateTime.fromMillisecondsSinceEpoch(e.timestamp),
+          timestamp: DateTime.fromMillisecondsSinceEpoch(
+            event.timestamp.toInt(),
+          ),
         ),
       );
     });
@@ -558,6 +808,18 @@ class MapLibreMapController extends MapLibrePlatform
       _onCameraTrackingDismissed();
     });
     _map.addControl(_geolocateControl, 'bottom-right');
+  }
+
+  /// Triggers the geolocate control, retrying if the control's internal
+  /// async setup hasn't completed yet (e.g. geolocation permission check).
+  void _triggerGeolocateControl([int retries = 5]) {
+    if (_geolocateControl == null) return;
+    final success = _geolocateControl!.trigger();
+    if (!success && retries > 0) {
+      Future.delayed(const Duration(milliseconds: 100), () {
+        _triggerGeolocateControl(retries - 1);
+      });
+    }
   }
 
   void _removeGeolocateControl() {
@@ -646,6 +908,74 @@ class MapLibreMapController extends MapLibrePlatform
   }
 
   @override
+  void setScaleControlEnabled(bool enabled) {
+    if (enabled) {
+      _addScaleControl();
+    } else {
+      _removeScaleControl();
+    }
+  }
+
+  @override
+  void setScaleControlPosition(ScaleControlPosition position) {
+    final positionString = switch (position) {
+      ScaleControlPosition.topLeft => 'top-left',
+      ScaleControlPosition.topRight => 'top-right',
+      ScaleControlPosition.bottomLeft => 'bottom-left',
+      ScaleControlPosition.bottomRight => 'bottom-right',
+    };
+    // Only re-add if position changed
+    if (_scaleControl != null && _scaleControlPosition != positionString) {
+      _addScaleControl(position: position);
+    }
+  }
+
+  @override
+  void setScaleControlUnit(ScaleControlUnit unit) {
+    if (_scaleControl != null) {
+      final unitString = switch (unit) {
+        ScaleControlUnit.metric => 'metric',
+        ScaleControlUnit.imperial => 'imperial',
+        ScaleControlUnit.nautical => 'nautical',
+      };
+      _scaleControl!.setUnit(unitString);
+    }
+  }
+
+  @override
+  void setFeatureTapsTriggersMapClick(bool triggers) {
+    _featureTapsTriggersMapClick = triggers;
+  }
+
+  void _addScaleControl({ScaleControlPosition? position}) {
+    _removeScaleControl();
+
+    final positionString = switch (position ??
+        ScaleControlPosition.bottomLeft) {
+      ScaleControlPosition.topLeft => 'top-left',
+      ScaleControlPosition.topRight => 'top-right',
+      ScaleControlPosition.bottomLeft => 'bottom-left',
+      ScaleControlPosition.bottomRight => 'bottom-right',
+    };
+
+    _scaleControl = ScaleControl(
+      ScaleControlOptions(
+        maxWidth: 80,
+      ),
+    );
+    _scaleControlPosition = positionString;
+    _map.addControl(_scaleControl, positionString);
+  }
+
+  void _removeScaleControl() {
+    if (_scaleControl != null) {
+      _map.removeControl(_scaleControl);
+      _scaleControl = null;
+      _scaleControlPosition = null;
+    }
+  }
+
+  @override
   void setCameraTargetBounds(LatLngBounds? bounds) {
     if (bounds == null) {
       _map.setMaxBounds(null);
@@ -680,6 +1010,11 @@ class MapLibreMapController extends MapLibrePlatform
   }
 
   @override
+  void setLogoViewAlignment(LogoViewPosition position) {
+    print('setLogoViewAlignment not available in web');
+  }
+
+  @override
   void setLogoViewMargins(int x, int y) {
     print('setLogoViewMargins not available in web');
   }
@@ -711,29 +1046,76 @@ class MapLibreMapController extends MapLibrePlatform
       //myLocationEnabled is false, ignore myLocationTrackingMode
       return;
     }
-    if (myLocationTrackingMode == 0) {
+    final shouldTrack = myLocationTrackingMode != 0;
+    if (shouldTrack != _trackUserLocation) {
+      _trackUserLocation = shouldTrack;
       _addGeolocateControl();
-    } else {
-      print('Only one tracking mode available in web');
-      _addGeolocateControl(trackUserLocation: true);
+      _triggerGeolocateControl();
     }
   }
 
   @override
-  void setStyleString(String? styleString) {
+  void setLocationEngineProperties({
+    required bool enableHighAccuracy,
+    required int maximumAge,
+    required int timeout,
+  }) {
+    final changed =
+        enableHighAccuracy != _enableHighAccuracy ||
+        maximumAge != _maximumAge ||
+        timeout != _timeout;
+    _enableHighAccuracy = enableHighAccuracy;
+    _maximumAge = maximumAge;
+    _timeout = timeout;
+    if (changed && _geolocateControl != null) {
+      _addGeolocateControl();
+      _triggerGeolocateControl();
+    }
+  }
+
+  /// Sets the map style.
+  ///
+  /// The [styleString] parameter can be one of the following:
+  /// - A JSON string representing a MapLibre style object.
+  /// - A URL (http/https) pointing to a MapLibre style JSON document.
+  /// - An absolute file path to a MapLibre style JSON file.
+  /// - An asset path (prefixed with 'assets/') to a style JSON included in the app bundle.
+  ///
+  /// The style must conform to the MapLibre Style Specification:
+  /// https://maplibre.org/projects/maplibre-gl-js/style-spec/
+  ///
+  /// Example usage:
+  /// ```dart
+  /// await controller.setStyle('https://demotiles.maplibre.org/style.json');
+  /// await controller.setStyle('{"version":8,"sources":{...},"layers":[...]}');
+  /// await controller.setStyle('/absolute/path/to/style.json');
+  /// await controller.setStyle('assets/styles/my_style.json');
+  /// ```
+  @override
+  Future<void> setStyle(dynamic styleObject) async {
     //remove old mouseenter callbacks to avoid multicalling
     for (final layerId in _interactiveFeatureLayerIds) {
-      _map.off('mouseenter', layerId, _onMouseEnterFeature);
-      _map.off('mousemouve', layerId, _onMouseEnterFeature);
-      _map.off('mouseleave', layerId, _onMouseLeaveFeature);
+      _map.off('mouseenter', layerId, _handleLayerMouseMove);
+      _map.off('mousemove', layerId, _handleLayerMouseMove);
+      _map.off('mouseleave', layerId, _handleLayerMouseMove);
       if (_dragEnabled) _map.off('mousedown', layerId, _onMouseDown);
     }
     _interactiveFeatureLayerIds.clear();
 
-    _map.setStyle(styleString);
-    // catch style loaded for later style changes
-    if (_mapReady) {
-      _map.once("styledata", _onStyleLoaded);
+    final sanitizedStyle = _sanitizeStyleObject(styleObject);
+    _map.setStyle(sanitizedStyle, {'diff': false});
+  }
+
+  /// Sanitizes the style object to ensure it is in the correct format.
+  /// If the style object is a JSON string, use JavaScript's native JSON.parse
+  /// to avoid Dart object metadata leaking into web workers.
+  dynamic _sanitizeStyleObject(dynamic styleObject) {
+    if (styleObject is String &&
+        (styleObject.startsWith('{') || styleObject.startsWith('['))) {
+      // Use JavaScript's native JSON.parse to create pure JS objects
+      return jsonParse(styleObject);
+    } else {
+      return styleObject;
     }
   }
 
@@ -785,7 +1167,9 @@ class MapLibreMapController extends MapLibrePlatform
   @override
   Future<void> removeLayer(String imageLayerId) async {
     _interactiveFeatureLayerIds.remove(imageLayerId);
-    _map.removeLayer(imageLayerId);
+    if (_map.getLayer(imageLayerId) != null) {
+      _map.removeLayer(imageLayerId);
+    }
   }
 
   @override
@@ -801,7 +1185,7 @@ class MapLibreMapController extends MapLibrePlatform
   }) async {
     final data = _makeFeatureCollection(geojson);
     _addedFeaturesByLayer[sourceId] = data;
-    _map.addSource(sourceId, {
+    _map.addSource(sourceId, <String, dynamic>{
       "type": 'geojson',
       "data": geojson, // pass the raw string here to avoid errors
       if (promoteId != null) "promoteId": promoteId,
@@ -809,13 +1193,22 @@ class MapLibreMapController extends MapLibrePlatform
   }
 
   Feature _makeFeature(Map<String, dynamic> geojsonFeature) {
+    final geometry = Map<String, dynamic>.from(
+      geojsonFeature["geometry"] as Map,
+    );
+    final propertiesRaw = geojsonFeature["properties"];
+    final properties =
+        propertiesRaw != null
+            ? Map<String, dynamic>.from(propertiesRaw as Map)
+            : null;
+
     return Feature(
       geometry: Geometry(
-        type: geojsonFeature["geometry"]["type"],
-        coordinates: geojsonFeature["geometry"]["coordinates"],
+        type: geometry["type"],
+        coordinates: geometry["coordinates"],
       ),
-      properties: geojsonFeature["properties"],
-      id: geojsonFeature["properties"]?["id"] ?? geojsonFeature["id"],
+      properties: properties,
+      id: properties?["id"] ?? geojsonFeature["id"],
     );
   }
 
@@ -830,7 +1223,12 @@ class MapLibreMapController extends MapLibrePlatform
     String sourceId,
     Map<String, dynamic> geojson,
   ) async {
-    final source = _map.getSource(sourceId) as GeoJsonSource;
+    final source = _map.getSource(sourceId);
+    if (source == null) return;
+    if (source is! GeoJsonSource) {
+      // Source exists but is not a GeoJsonSource; nothing to update.
+      return;
+    }
     final data = _makeFeatureCollection(geojson);
     _addedFeaturesByLayer[sourceId] = data;
     source.setData(data);
@@ -959,17 +1357,19 @@ class MapLibreMapController extends MapLibrePlatform
     Map<String, dynamic> properties,
   ) async {
     for (final entry in properties.entries) {
-      // Very hacky: because we don't know if the property is a layout
-      // or paint property, we try to set it as both.
-      try {
-        _map.setLayoutProperty(layerId, entry.key, entry.value);
-      } catch (e) {
-        print('Caught exception (usually safe to ignore): $e');
-      }
+      // Try paint property first (most common), then layout property
       try {
         _map.setPaintProperty(layerId, entry.key, entry.value);
       } catch (e) {
-        print('Caught exception (usually safe to ignore): $e');
+        // If setPaintProperty fails, try setLayoutProperty
+        try {
+          _map.setLayoutProperty(layerId, entry.key, entry.value);
+        } catch (e) {
+          // If both fail, the property doesn't exist on this layer type
+          print(
+            'Warning: Could not set property "${entry.key}" on layer "$layerId" for value "${entry.value}": $e',
+          );
+        }
       }
     }
   }
@@ -1081,14 +1481,14 @@ class MapLibreMapController extends MapLibrePlatform
     dynamic filter,
     required bool enableInteraction,
   }) async {
-    final layout = Map.fromEntries(
+    final layout = Map<String, dynamic>.fromEntries(
       properties.entries.where((entry) => isLayoutProperty(entry.key)),
     );
-    final paint = Map.fromEntries(
+    final paint = Map<String, dynamic>.fromEntries(
       properties.entries.where((entry) => !isLayoutProperty(entry.key)),
     );
 
-    _map.addLayer({
+    _map.addLayer(<String, dynamic>{
       'id': layerId,
       'type': layerType,
       'source': sourceId,
@@ -1102,24 +1502,56 @@ class MapLibreMapController extends MapLibrePlatform
 
     if (enableInteraction) {
       _interactiveFeatureLayerIds.add(layerId);
-      if (layerType == "fill") {
-        _map.on('mousemove', layerId, _onMouseEnterFeature);
-      } else {
-        _map.on('mouseenter', layerId, _onMouseEnterFeature);
-      }
-      _map.on('mouseleave', layerId, _onMouseLeaveFeature);
+      _map.on('mouseenter', layerId, _handleLayerMouseMove);
+      _map.on('mousemove', layerId, _handleLayerMouseMove);
+      _map.on('mouseleave', layerId, _handleLayerMouseMove);
       if (_dragEnabled) _map.on('mousedown', layerId, _onMouseDown);
     }
   }
 
-  void _onMouseEnterFeature(_) {
-    if (_draggedFeatureId == null) {
+  void _handleLayerMouseMove(Event e, String layerId) {
+    // Normalize feature ids to String to avoid type mismatch (ids can be int, String, etc.)
+    final currentHoveredFeatures =
+        e.features.map((f) => f.id?.toString()).whereType<String>().toList();
+    final lastHoveredFeatures = _hoveredFeatureIdsByLayer[layerId] ?? [];
+    final features = <String>{
+      ...currentHoveredFeatures,
+      ...lastHoveredFeatures,
+    };
+    _hoveredFeatureIdsByLayer[layerId] = currentHoveredFeatures;
+
+    for (final feature in features) {
+      final isCurrentlyHovered = currentHoveredFeatures.contains(feature);
+      final isPreviouslyHovered = lastHoveredFeatures.contains(feature);
+      late final String eventType;
+      if (isCurrentlyHovered && isPreviouslyHovered) {
+        eventType = 'move';
+      } else if (isCurrentlyHovered && !isPreviouslyHovered) {
+        eventType = 'enter';
+        if (_draggedFeatureId == null) {
+          _map.getCanvas().style.cursor = 'pointer';
+        }
+      } else if (!isCurrentlyHovered && isPreviouslyHovered) {
+        eventType = 'leave';
+      }
+
+      onFeatureHoverPlatform({
+        'id': feature,
+        'point': Point<double>(e.point.x.toDouble(), e.point.y.toDouble()),
+        'latLng': LatLng(e.lngLat.lat.toDouble(), e.lngLat.lng.toDouble()),
+        'eventType': eventType,
+      });
+    }
+
+    final isAnyFeatureHovered = _hoveredFeatureIdsByLayer.values.any(
+      (hoveredFeatures) => hoveredFeatures.isNotEmpty,
+    );
+    if (isAnyFeatureHovered && _draggedFeatureId == null) {
       _map.getCanvas().style.cursor = 'pointer';
     }
-  }
-
-  void _onMouseLeaveFeature(_) {
-    _map.getCanvas().style.cursor = '';
+    if (!isAnyFeatureHovered) {
+      _map.getCanvas().style.cursor = '';
+    }
   }
 
   @override
@@ -1254,6 +1686,57 @@ class MapLibreMapController extends MapLibrePlatform
   }
 
   @override
+  Future<void> setFeatureState(
+    String sourceId,
+    String featureId,
+    Map<String, dynamic> state, {
+    String? sourceLayer,
+  }) async {
+    final feature = FeatureIdentifierJsImpl(
+      source: sourceId,
+      id: featureId.jsify(),
+      sourceLayer: sourceLayer,
+    );
+
+    _map.setFeatureState(feature, state.jsify());
+  }
+
+  @override
+  Future<void> removeFeatureState(
+    String sourceId, {
+    String? featureId,
+    String? stateKey,
+    String? sourceLayer,
+  }) async {
+    final feature = FeatureIdentifierJsImpl(
+      source: sourceId,
+      id: featureId.jsify(),
+      sourceLayer: sourceLayer,
+    );
+
+    _map.removeFeatureState(feature, stateKey);
+  }
+
+  @override
+  Future<Map<String, dynamic>?> getFeatureState(
+    String sourceId,
+    String featureId, {
+    String? sourceLayer,
+  }) async {
+    final feature = FeatureIdentifierJsImpl(
+      source: sourceId,
+      id: featureId.jsify(),
+      sourceLayer: sourceLayer,
+    );
+
+    final state = _map.getFeatureState(feature);
+    if (state == null) return null;
+
+    // Convert JSObject to Dart Map
+    return (state as JSObject).dartify() as Map<String, dynamic>?;
+  }
+
+  @override
   void resizeWebMap() {
     _onMapResize();
   }
@@ -1275,11 +1758,97 @@ class MapLibreMapController extends MapLibrePlatform
 
   @override
   Future<List> getLayerIds() async {
-    return _map.getLayers().map((e) => e.id).toList();
+    final layers = _map.getLayers();
+    return layers.map((layer) => layer.id).toList();
   }
 
   @override
   Future<List> getSourceIds() async {
-    throw UnimplementedError();
+    final sourceIds = _map.getSourceIds();
+    return sourceIds;
+  }
+
+  @override
+  Future<bool?> getLayerVisibility(String layerId) async {
+    final property = _map.getLayoutProperty(layerId, 'visibility');
+    if (property == null) return true;
+    if (property is String) return property != 'none';
+    return true;
+  }
+
+  @override
+  Future<void> waitUntilMapIsIdleAfterMovement() async {
+    final complete = Completer<void>();
+    _map.once('idle', (_) => complete.complete());
+    return complete.future;
+  }
+
+  @override
+  Future<void> waitUntilMapTilesAreLoaded() async {
+    if (_map.areTilesLoaded()) {
+      return;
+    }
+
+    final tilesLoadedCompleter = Completer<void>();
+    late void Function(dynamic) listener;
+    listener = (_) {
+      if (_map.areTilesLoaded()) {
+        _map.off('sourcedata', listener);
+        if (!tilesLoadedCompleter.isCompleted) {
+          tilesLoadedCompleter.complete();
+        }
+      }
+    };
+    _map.on('sourcedata', listener);
+
+    await tilesLoadedCompleter.future;
+  }
+
+  @override
+  Future<ui.Size> setWebMapToCustomSize(ui.Size size) async {
+    final initialSize = ui.Size(
+      _map.getContainer().clientWidth.toDouble(),
+      _map.getContainer().clientHeight.toDouble(),
+    );
+
+    _map.getContainer().style.width = '${size.width}px';
+    _map.getContainer().style.height = '${size.height}px';
+    _map.resize();
+
+    await waitUntilMapIsIdleAfterMovement();
+    return initialSize;
+  }
+
+  @override
+  Future<Uint8List> takeSnapshot({int? width, int? height}) async {
+    ui.Size? originalSize;
+
+    // If custom size requested, temporarily resize the map
+    if (width != null && height != null) {
+      originalSize = await setWebMapToCustomSize(
+        ui.Size(width.toDouble(), height.toDouble()),
+      );
+      await waitUntilMapTilesAreLoaded();
+    }
+
+    // "preserveDrawingBuffer" is set to false in the WebGL context to get the best possible performance,
+    // therefore we cannot directly use the canvas.toDataURL() method to get a snapshot of the map because it would be blank then.
+    // That's the reason why we trigger a repaint and then directly catch the image data from the canvas during the rendering.
+    final completer = Completer<String>();
+    _map.once('render', (_) {
+      final canvas = _map.getCanvas();
+      final dataUrl = canvas.toDataUrl('image/png');
+      completer.complete(dataUrl);
+    });
+    _map.triggerRepaint();
+    final dataUrl = await completer.future;
+
+    // Restore original size if we changed it
+    if (originalSize != null) {
+      await setWebMapToCustomSize(originalSize);
+    }
+
+    final base64Data = dataUrl.split(',').last;
+    return base64Decode(base64Data);
   }
 }
