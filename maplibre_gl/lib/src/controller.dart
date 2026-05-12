@@ -118,8 +118,9 @@ class MapLibreMapController extends ChangeNotifier {
     _cameraPosition = initialCameraPosition;
 
     _maplibrePlatform.onFeatureTappedPlatform.add((payload) {
-      final id = payload["id"].toString();
-      final layerId = payload["layerId"];
+
+      final id = payload["id"]?.toString() ?? '';
+      final layerId = payload["layerId"]?.toString() ?? '';
       final point = payload["point"];
       final latLng = payload["latLng"];
       final annotation = getAnnotationById(id);
